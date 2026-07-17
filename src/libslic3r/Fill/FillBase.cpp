@@ -54,6 +54,7 @@
 #include "libslic3r/Utils.hpp"
 #include "libslic3r/Flow.hpp"
 #include "FillRadial.hpp"
+#include "FillNormalizedLines.hpp"
 // #define INFILL_DEBUG_OUTPUT
 
 namespace Slic3r {
@@ -88,7 +89,7 @@ Fill* Fill::new_from_type(const InfillPattern type)
     case ipArchimedeanChords:   return new FillArchimedeanChords();
     case ipHilbertCurve:        return new FillHilbertCurve();
     case ipOctagramSpiral:      return new FillOctagramSpiral();
-    case ipRadial:              return new FillRadial();
+    case ipBridgeNormalized:    return new FillNormalizedLines();
     case ipAdaptiveCubic:       return new FillAdaptive::Filler();
     case ipSupportCubic:        return new FillAdaptive::Filler();
     case ipSupportBase:         return new FillSupportBase();  // simply line fill
