@@ -23,6 +23,7 @@
 #include <memory>
 #include <math.h>
 #include <numeric>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -232,6 +233,28 @@ TEST_CASE("Pattern path length", "[Fill]") {
     }
 }
 
+// The normalized bridge fill joins neighbouring spokes into one zigzag (every
+// other spoke reversed, joined by a short move along the boundary). Split it
+// back into individual spokes, each oriented from the end nearer the origin
+// (the centre of the hole in these tests) outwards, so spacing can be checked
+// per spoke. Connectors are a few line widths long; spokes span the bridge.
+static Slic3r::Polylines to_spokes(const Slic3r::Polylines &paths)
+{
+    Slic3r::Polylines out;
+    for (const Slic3r::Polyline &pl : paths)
+        for (size_t i = 1; i < pl.points.size(); ++i) {
+            Slic3r::Point a = pl.points[i - 1], b = pl.points[i];
+            if (unscale<double>((b - a).cast<double>().norm()) < 2.)
+                continue;
+            if (a.cast<double>().norm() > b.cast<double>().norm())
+                std::swap(a, b);
+            Slic3r::Polyline spoke;
+            spoke.points = { a, b };
+            out.emplace_back(std::move(spoke));
+        }
+    return out;
+}
+
 TEST_CASE("Normalized bridge line fill", "[Fill]") {
     // A 40x40mm square with a finely-tessellated 10mm-diameter circular hole in
     // the middle stands in for an annular bridge: an outer contour with an inner
@@ -258,7 +281,7 @@ TEST_CASE("Normalized bridge line fill", "[Fill]") {
     SECTION("Lines cast from the hole reach the outer contour without gaps") {
         Slic3r::ExPolygon annulus(square, hole);
         Surface surface(stBottomBridge, annulus);
-        Slic3r::Polylines paths = filler->fill_surface(&surface, fill_params);
+        Slic3r::Polylines paths = to_spokes(filler->fill_surface(&surface, fill_params));
 
         REQUIRE(paths.size() > 4);
         // Every line must lie inside the annulus, not cross into the hole or past the contour.
@@ -276,7 +299,7 @@ TEST_CASE("Normalized bridge line fill", "[Fill]") {
     SECTION("Falls back to full coverage when the boundary has no favorable curvature") {
         Slic3r::ExPolygon plain(square);
         Surface surface(stBottomBridge, plain);
-        Slic3r::Polylines paths = filler->fill_surface(&surface, fill_params);
+        Slic3r::Polylines paths = to_spokes(filler->fill_surface(&surface, fill_params));
         REQUIRE(!paths.empty());
     }
 }
@@ -306,7 +329,7 @@ TEST_CASE("Normalized bridge lines stay close together far from a small hole", "
 
     Slic3r::ExPolygon annulus(square, hole);
     Surface surface(stBottomBridge, annulus);
-    Slic3r::Polylines paths = filler->fill_surface(&surface, fill_params);
+    Slic3r::Polylines paths = to_spokes(filler->fill_surface(&surface, fill_params));
     REQUIRE(paths.size() > 4);
 
     // Sort the far (outer) endpoints by angle around the hole, then measure the
@@ -366,7 +389,7 @@ TEST_CASE("Normalized bridge lines bridge a seam vertex in an otherwise curved h
 
     Slic3r::ExPolygon annulus(square, hole);
     Surface surface(stBottomBridge, annulus);
-    Slic3r::Polylines paths = filler->fill_surface(&surface, fill_params);
+    Slic3r::Polylines paths = to_spokes(filler->fill_surface(&surface, fill_params));
     REQUIRE(paths.size() > 4);
 
     std::vector<Point> far_points;
@@ -409,10 +432,81 @@ TEST_CASE("Normalized bridge lines bridge a seam vertex in an otherwise curved h
     REQUIRE(min_gap_mm > spacing_mm * 0.05);
 }
 
+TEST_CASE("Normalized bridge lines do not stack up at notches in the outer contour", "[Fill]") {
+    // Regression test: a ring-shaped bridge whose outer contour has inward
+    // notches (like the gaps between a tyre's tread lugs) used to fire a fan
+    // of lines from every notch on top of the spokes from the hole, piling
+    // many layers' worth of crossing lines into one bridge layer.
+    Slic3r::Points outer;
+    const int lugs = 20;
+    for (int i = 0; i < lugs * 4; ++i) {
+        double theta = 2. * M_PI * double(i) / double(lugs * 4);
+        double r     = (i % 4 < 2) ? 20. : 17.;   // lugs at r 20, gaps at r 17
+        outer.push_back(Point::new_scale(r * std::cos(theta), r * std::sin(theta)));
+    }
+    Slic3r::Points hole;
+    for (int i = 0; i < 64; ++i) {
+        double theta = 2. * M_PI * double(i) / 64.;
+        hole.push_back(Point::new_scale(10. * std::cos(theta), 10. * std::sin(theta)));
+    }
+    std::reverse(hole.begin(), hole.end());
+    Slic3r::ExPolygon ring(outer, hole);
+
+    std::unique_ptr<Slic3r::Fill> filler(Slic3r::Fill::new_from_type("bridgenormalized"));
+    filler->bounding_box = get_extents(ring.contour);
+    filler->spacing = 0.4;
+    FillParams fill_params;
+    fill_params.density = 1.0;
+    fill_params.dont_adjust = true;
+    Surface surface(stBottomBridge, ring);
+    Slic3r::Polylines paths = filler->fill_surface(&surface, fill_params);
+    REQUIRE(!paths.empty());
+
+    // Stays inside the bridge.
+    REQUIRE(diff_pl(paths, offset(ring, float(SCALED_EPSILON * 10))).empty());
+
+    // No more line than the bridge area needs: total length about area / spacing,
+    // plus the short joins between spokes (the old behaviour gave ~18x here).
+    double total_mm = 0.;
+    for (const Polyline &pl : paths)
+        total_mm += unscale<double>(pl.length());
+    const double needed_mm = unscale<double>(unscale<double>(ring.area())) / 0.4;
+    REQUIRE(total_mm < needed_mm * 2.);
+
+    // No two spokes cross.
+    Slic3r::Polylines spokes = to_spokes(paths);
+    size_t crossings = 0;
+    for (size_t i = 0; i < spokes.size(); ++i)
+        for (size_t j = i + 1; j < spokes.size(); ++j) {
+            Point ip;
+            if (Line(spokes[i].points.front(), spokes[i].points.back())
+                    .intersection(Line(spokes[j].points.front(), spokes[j].points.back()), &ip))
+                ++crossings;
+        }
+    REQUIRE(crossings == 0);
+}
+
 TEST_CASE("Normalize bridge lines option selects which Fill class handles a bridge", "[Fill]") {
     // Regression test: normalize_bridge_lines must actually control the pattern used
     // for a bridge - leaving it disabled must not silently keep producing the
     // curvature-following line pattern (or vice versa).
+    // Distinct directions (in 5 degree buckets, ignoring sense) of bridge
+    // segments longer than 2 mm.
+    auto long_line_directions = [](const Print &print) {
+        std::set<int> buckets;
+        for (const Layer *layer : print.objects().front()->layers())
+            for (const LayerRegion *region : layer->regions())
+                for (const ExtrusionEntity *entity : region->fills.flatten().entities)
+                    if (entity->role() == erBridgeInfill || entity->role() == erInternalBridgeInfill)
+                        if (const auto *path = dynamic_cast<const ExtrusionPath *>(entity))
+                            for (const Line &l : path->as_polyline().lines())
+                                if (unscale<double>(l.length()) > 2.) {
+                                    double ang = std::atan2(double(l.b.y() - l.a.y()), double(l.b.x() - l.a.x()));
+                                    if (ang < 0) ang += M_PI;
+                                    buckets.insert(int(ang * 180. / M_PI / 5.) % 36);
+                                }
+        return buckets.size();
+    };
     auto bridge_path_count = [](const Print &print) {
         size_t count = 0;
         for (const Layer *layer : print.objects().front()->layers())
@@ -436,10 +530,10 @@ TEST_CASE("Normalize bridge lines option selects which Fill class handles a brid
     size_t normalized_paths = bridge_path_count(print_normalized);
 
     REQUIRE(default_paths > 0);
-    // The curvature-following pattern draws one disconnected line per sampled origin
-    // around the hole, so it produces far more separate extrusion paths than a
-    // connected rectilinear/monotonic sweep over the same bridge-over-a-hole.
-    REQUIRE(normalized_paths > default_paths * 3);
+    // The curvature-following pattern lays its long lines in many directions
+    // (spokes around the hole); a rectilinear/monotonic sweep uses one.
+    REQUIRE(normalized_paths > 0);
+    REQUIRE(long_line_directions(print_normalized) > long_line_directions(print_default) + 4);
 }
 
 TEST_CASE("Normalize bridge lines falls back to the default fill angle on a flat bridge", "[Fill]") {
