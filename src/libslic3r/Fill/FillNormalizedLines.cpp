@@ -322,17 +322,21 @@ static bool nearest_ray_intersection(
 // Casts a line from arc-length position `d` along `chain` and, if it hits
 // the opposite boundary, appends it to `polylines_out`. Reports the far
 // endpoint back to the caller so adjacent lines can be checked for gaps.
+struct ChainLine
+{
+    double d;      // arc-length position of the origin along its chain
+    Line   line;   // origin (on the chain) -> hit (on the opposite boundary)
+};
+
 static bool emit_line(
     const Chain &chain, double d, const std::vector<const Polygon *> &rings,
-    double ray_len, double min_hit_distance, Polylines &polylines_out, Point *hit_out)
+    double ray_len, double min_hit_distance, std::vector<ChainLine> &lines_out, Point *hit_out)
 {
     NormalOrigin o = sample_at(chain, d);
     Point        hit;
     if (!nearest_ray_intersection(o.point, o.normal, ray_len, min_hit_distance, rings, chain.ring_index, &hit))
         return false;
-    Polyline pl;
-    pl.points = { o.point, hit };
-    polylines_out.emplace_back(std::move(pl));
+    lines_out.push_back({ d, Line(o.point, hit) });
     *hit_out = hit;
     return true;
 }
@@ -346,7 +350,7 @@ static bool emit_line(
 static void refine_gap(
     const Chain &chain, double d0, const Point &hit0, bool valid0, double d1, const Point &hit1, bool valid1,
     int depth, const std::vector<const Polygon *> &rings, double ray_len, double min_hit_distance,
-    double target_spacing, Polylines &polylines_out)
+    double target_spacing, std::vector<ChainLine> &polylines_out)
 {
     static const int kMaxDepth = 6;
     if (depth >= kMaxDepth || !valid0 || !valid1)
@@ -379,7 +383,12 @@ void FillNormalizedLines::_fill_surface_single(
         rings.push_back(&h);
 
     std::vector<Chain> chains;
-    for (size_t ri = 0; ri < rings.size(); ++ri)
+    // When the bridge has holes (a ring-shaped bridge), only cast
+    // from the holes. The shortest span of a ring always starts at its inner
+    // wall; inward notches of the outer contour (e.g. gaps between tyre
+    // lugs) would otherwise each fire their own fan of lines across the whole
+    // bridge, stacking many overlapping layers' worth of lines into one.
+    for (size_t ri = (expolygon.holes.empty() ? 0 : 1); ri < rings.size(); ++ri)
         collect_chains(*rings[ri], ri, chains);
 
     if (chains.empty()) {
@@ -390,9 +399,27 @@ void FillNormalizedLines::_fill_surface_single(
     const double ray_len          = 2. * this->bounding_box.radius() + double(min_spacing);
     const double min_hit_distance = double(SCALED_EPSILON) * 10.;
 
+    // Lines accepted so far (all chains), used to reject crossing/crowding lines.
+    std::vector<Line> accepted;
+    auto conflicts = [&accepted, target_spacing](const Line &l) {
+        const double crowd = 0.5 * target_spacing;
+        const Point  mid((l.a.x() + l.b.x()) / 2, (l.a.y() + l.b.y()) / 2);
+        for (const Line &o : accepted) {
+            Point ip;
+            // a proper crossing (not merely touching at an end)
+            if (l.intersection(o, &ip) &&
+                (ip - l.a).cast<double>().norm() > crowd && (ip - l.b).cast<double>().norm() > crowd)
+                return true;
+            if (o.distance_to(mid) < crowd && o.distance_to(l.a) < crowd * 2 && o.distance_to(l.b) < crowd * 2)
+                return true;
+        }
+        return false;
+    };
+
     for (const Chain &chain : chains) {
         if (chain.total_len < SCALED_EPSILON)
             continue;
+        std::vector<ChainLine> chain_lines;
 
         // Initial, evenly-spaced samples along the chain, right out to its end
         // points: the tangent there is a smoothed average of neighboring
@@ -424,20 +451,58 @@ void FillNormalizedLines::_fill_surface_single(
         std::vector<Point> hits(ds.size());
         std::vector<bool>  valids(ds.size());
         for (size_t i = 0; i < ds.size(); ++i)
-            valids[i] = emit_line(chain, ds[i], rings, ray_len, min_hit_distance, polylines_out, &hits[i]);
+            valids[i] = emit_line(chain, ds[i], rings, ray_len, min_hit_distance, chain_lines, &hits[i]);
 
-        if (ds.size() < 2)
-            continue;
-        size_t pair_count = chain.closed ? ds.size() : ds.size() - 1;
+        const size_t pair_count = ds.size() < 2 ? 0 : chain.closed ? ds.size() : ds.size() - 1;
         for (size_t i = 0; i < pair_count; ++i) {
             size_t j = (i + 1) % ds.size();
             refine_gap(chain, ds[i], hits[i], valids[i], ds[j], hits[j], valids[j], 0,
-                       rings, ray_len, min_hit_distance, target_spacing, polylines_out);
+                       rings, ray_len, min_hit_distance, target_spacing, chain_lines);
         }
+
+        // Order by position along the chain, drop crossing/crowding lines, then
+        // join neighbours into one zigzag (every other line reversed, joined by
+        // a short move along the boundary) instead of one retract + lift +
+        // travel per line.
+        std::sort(chain_lines.begin(), chain_lines.end(),
+                  [](const ChainLine &a, const ChainLine &b) { return a.d < b.d; });
+        const double join_limit = 3. * target_spacing;
+        Polyline     current;
+        bool         flip = false;
+        for (const ChainLine &cl : chain_lines) {
+            if (conflicts(cl.line))
+                continue;
+            accepted.push_back(cl.line);
+            Point a = flip ? cl.line.b : cl.line.a;
+            Point b = flip ? cl.line.a : cl.line.b;
+            if (!current.points.empty() && (a - current.points.back()).cast<double>().norm() <= join_limit) {
+                current.points.push_back(a);
+                current.points.push_back(b);
+            } else {
+                if (current.points.size() >= 2)
+                    polylines_out.emplace_back(std::move(current));
+                current.points = { a, b };
+            }
+            flip = !flip;
+        }
+        if (current.points.size() >= 2)
+            polylines_out.emplace_back(std::move(current));
     }
 
-    if (polylines_out.empty())
+    if (polylines_out.empty()) {
         fill_surface_fallback(*this, params, direction, expolygon, polylines_out);
+        return;
+    }
+
+    // Pockets the spokes can't reach (e.g. slanted corners of tyre
+    // lugs off the outer contour) get ordinary straight bridge lines, so the
+    // bridge has no holes. Each spoke covers half a spacing either side.
+    ExPolygons leftover = diff_ex(ExPolygons{ expolygon }, offset(polylines_out, float(target_spacing * 0.5 + SCALED_EPSILON)));
+    for (const ExPolygon &ex : leftover) {
+        if (ex.area() < 4. * target_spacing * target_spacing)
+            continue;   // slivers along the walls: nothing worth bridging
+        fill_surface_fallback(*this, params, direction, ex, polylines_out);
+    }
 }
 
 void FillNormalizedLines::_fill_surface_single(const FillParams& params,
